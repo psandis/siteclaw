@@ -12,14 +12,6 @@ export function loadSites(path = "sites.json"): SiteEntry[] {
   return parsed;
 }
 
-export function findSite(sites: SiteEntry[], name: string): SiteEntry {
-  const site = sites.find((s) => s.name === name);
-  if (!site) {
-    throw new Error(`Site "${name}" not found in sites.json`);
-  }
-  return site;
-}
-
 // Matches "https://example.com" as-is, and bare domains like "example.com" or
 // "www.google.com" (no scheme) so a one-off check doesn't require typing the "https://".
 function looksLikeUrl(value: string): boolean {
@@ -35,8 +27,8 @@ export function resolveSiteOrUrl(siteOrUrl: string, sitesPath: string): SiteEntr
   let sites: SiteEntry[] = [];
   try {
     sites = loadSites(sitesPath);
-  } catch (err: any) {
-    if (err.code !== "ENOENT") throw err;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
   }
 
   const configured = sites.find((s) => s.name === siteOrUrl);
@@ -47,7 +39,5 @@ export function resolveSiteOrUrl(siteOrUrl: string, sitesPath: string): SiteEntr
     return { name: siteOrUrl, url };
   }
 
-  throw new Error(
-    `"${siteOrUrl}" is not a configured site name in ${sitesPath} and doesn't look like a URL.`,
-  );
+  throw new Error(`"${siteOrUrl}" is not a configured site name in ${sitesPath} and doesn't look like a URL.`);
 }

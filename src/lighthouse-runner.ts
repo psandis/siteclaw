@@ -1,8 +1,10 @@
 import * as chromeLauncher from "chrome-launcher";
 import lighthouse from "lighthouse";
-// Lighthouse's own shipped desktop preset (formFactor, throttling, screen emulation, UA) —
+// Lighthouse's own shipped desktop preset (formFactor, throttling, screen emulation, UA),
 // not reconstructed here, since that would risk drifting from Lighthouse's real defaults.
 import desktopConfig from "lighthouse/core/config/desktop-config.js";
+import { field, itemsOf, num, numOrNull, type Row } from "./audit-data.js";
+import { toThirdPartyImpacts } from "./third-party.js";
 import type {
   CoreMetrics,
   Device,
@@ -11,11 +13,10 @@ import type {
   Opportunity,
   RenderBlockingResource,
   SecurityFindings,
-  ThirdPartyImpact,
 } from "./types.js";
 
-function sumWastedBytes(items: any[]): number {
-  return items.reduce((sum, item) => sum + (item.wastedBytes ?? 0), 0);
+function sumWastedBytes(items: Row[]): number {
+  return items.reduce((sum, item) => sum + num(item.wastedBytes), 0);
 }
 
 // Lighthouse audits a page by driving a real (headless) Chrome instance, so it needs its own
@@ -26,7 +27,7 @@ function sumWastedBytes(items: any[]): number {
 // so which audits get surfaced can change without touching this file.
 //
 // best-practices is included alongside performance (not performance alone) specifically to get
-// real security-relevant audits (is-on-https, has-hsts, csp-xss, deprecations) computed at all —
+// real security-relevant audits (is-on-https, has-hsts, csp-xss, deprecations) computed at all:
 // they don't run if only the performance category is requested.
 export async function runLighthouse(
   url: string,
@@ -38,7 +39,7 @@ export async function runLighthouse(
     const runnerResult = await lighthouse(
       url,
       { port: chrome.port, output: "json", onlyCategories: ["performance", "best-practices"] },
-      device === "desktop" ? (desktopConfig as any) : undefined,
+      device === "desktop" ? desktopConfig : undefined,
     );
 
     if (!runnerResult) {
@@ -63,55 +64,57 @@ export async function runLighthouse(
 
     // Render-blocking resources are tracked separately from the configurable opportunity list
     // below because they're central to the tool's cross-site correlation feature.
-    const renderBlockingResources: RenderBlockingResource[] = (
-      lhr.audits["render-blocking-resources"]?.details as any
-    )?.items?.map((item: any) => ({
-      url: item.url,
-      wastedMs: item.wastedMs ?? 0,
-    })) ?? [];
+    // Lighthouse 13 replaced the old render-blocking-resources audit with render-blocking-insight
+    // (its meta declares replacesAudits: ['render-blocking-resources']); items keep url/wastedMs.
+    const renderBlockingResources: RenderBlockingResource[] = itemsOf(lhr.audits["render-blocking-insight"]?.details)
+      .filter((item) => typeof item.url === "string")
+      .map((item) => ({ url: item.url as string, wastedMs: num(item.wastedMs) }));
 
     // A Lighthouse audit with score < 1 means there's room for improvement; a null score
     // means the audit doesn't apply to this page (not a failure), so it's excluded, not flagged.
+    // Savings are read from both audit styles: classic byte-efficiency audits put them in
+    // details.overallSavingsBytes/Ms; insight audits (*-insight) put bytes in
+    // details.debugData.wastedBytes and ms in numericValue when numericUnit is "millisecond".
     const opportunities: Opportunity[] = opportunityAudits
       .map((id) => lhr.audits[id])
       .filter((audit) => audit && audit.score !== null && audit.score < 1)
-      .map((audit) => ({
-        auditId: audit.id,
-        title: audit.title,
-        description: audit.description,
-        wastedBytes: (audit.details as any)?.overallSavingsBytes ?? null,
-        wastedMs: (audit.details as any)?.overallSavingsMs ?? null,
-      }));
+      .map((audit) => {
+        const details: unknown = audit.details;
+        return {
+          auditId: audit.id,
+          title: audit.title,
+          description: audit.description,
+          wastedBytes:
+            numOrNull(field(details, "overallSavingsBytes")) ??
+            numOrNull(field(field(details, "debugData"), "wastedBytes")),
+          wastedMs:
+            numOrNull(field(details, "overallSavingsMs")) ??
+            (audit.numericUnit === "millisecond" ? numOrNull(audit.numericValue) : null),
+        };
+      });
 
     // network-requests lists one row per request (not pre-aggregated), so totals are summed
     // here. third-parties-insight (replaces the removed third-party-summary audit) gives
     // per-origin main-thread blocking time and transfer size directly.
-    const requestItems: any[] = (lhr.audits["network-requests"]?.details as any)?.items ?? [];
+    const requestItems = itemsOf(lhr.audits["network-requests"]?.details);
     const totalRequests = requestItems.length;
-    const totalTransferBytes = requestItems.reduce((sum, r) => sum + (r.transferSize ?? 0), 0);
+    const totalTransferBytes = requestItems.reduce((sum, r) => sum + num(r.transferSize), 0);
 
-    const thirdPartyItems: any[] = (lhr.audits["third-parties-insight"]?.details as any)?.items ?? [];
-    const thirdParty: ThirdPartyImpact[] = thirdPartyItems
-      .map((item) => ({
-        entity: typeof item.entity === "string" ? item.entity : String(item.entity),
-        blockingMs: item.mainThreadTime ?? 0,
-        transferBytes: item.transferSize ?? 0,
-      }))
-      .slice(0, 5);
+    const thirdParty = toThirdPartyImpacts(itemsOf(lhr.audits["third-parties-insight"]?.details));
 
     // legacy-javascript-insight/duplicated-javascript-insight report per-file wasted bytes with
     // no pre-summed total, so it's summed here. modern-http-insight lists requests still on
-    // HTTP/1.1 instead of HTTP/2+, one row per request — the count itself is the finding.
-    const legacyJsItems: any[] = (lhr.audits["legacy-javascript-insight"]?.details as any)?.items ?? [];
-    const duplicatedJsItems: any[] = (lhr.audits["duplicated-javascript-insight"]?.details as any)?.items ?? [];
-    const legacyHttpItems: any[] = (lhr.audits["modern-http-insight"]?.details as any)?.items ?? [];
+    // HTTP/1.1 instead of HTTP/2+, one row per request; the count itself is the finding.
+    const legacyJsItems = itemsOf(lhr.audits["legacy-javascript-insight"]?.details);
+    const duplicatedJsItems = itemsOf(lhr.audits["duplicated-javascript-insight"]?.details);
+    const legacyHttpItems = itemsOf(lhr.audits["modern-http-insight"]?.details);
 
     const diagnostics: Diagnostics = {
       domElementCount: lhr.audits["dom-size-insight"]?.numericValue ?? 0,
       totalRequests,
       totalTransferBytes,
       thirdParty,
-      serverResponseTimeMs: lhr.audits["server-response-time"]?.numericValue ?? 0,
+      serverResponseTimeMs: lhr.audits["server-response-time"]?.numericValue ?? null,
       legacyJavascriptWastedBytes: sumWastedBytes(legacyJsItems),
       duplicatedJavascriptWastedBytes: sumWastedBytes(duplicatedJsItems),
       legacyHttpRequestCount: legacyHttpItems.length,
@@ -120,9 +123,10 @@ export async function runLighthouse(
     // best-practices audits: score === 1 is a pass, 0 is a fail, null means not applicable
     // to this page. Treated as a pass when not applicable, since there's nothing to flag.
     const passes = (id: string) => lhr.audits[id]?.score !== 0;
-    const deprecationsAudit = lhr.audits.deprecations;
-    const deprecatedApiUsages: string[] =
-      (deprecationsAudit?.details as any)?.items?.map((item: any) => item.value ?? String(item)) ?? [];
+    // Each deprecations item carries the human-readable message in `value` (deprecations.js).
+    const deprecatedApiUsages: string[] = itemsOf(lhr.audits.deprecations?.details).map((item) =>
+      typeof item.value === "string" ? item.value : "Unknown deprecation",
+    );
 
     const security: SecurityFindings = {
       onHttps: passes("is-on-https"),

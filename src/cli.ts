@@ -1,23 +1,42 @@
 #!/usr/bin/env node
+import { readFileSync } from "node:fs";
 import { Command } from "commander";
-import { loadConfig } from "./config.js";
+import { loadConfig, type SiteclawConfig } from "./config.js";
 import { findSharedRenderBlockingResources } from "./correlate.js";
 import { getHistoryForSite, getLatestRunPerSite, insertRun, openDb } from "./db.js";
+import { buildDiagnosis } from "./diagnosis.js";
 import { runLighthouse } from "./lighthouse-runner.js";
 import { rate } from "./ratings.js";
-import { buildDiagnosis } from "./diagnosis.js";
 import { loadSites, resolveSiteOrUrl } from "./sites.js";
-import type { CoreMetrics, Device, Diagnostics, Run, SecurityFindings } from "./types.js";
+import type { CoreMetrics, Device, Diagnostics, LighthouseResult, Run, SecurityFindings } from "./types.js";
 
-// Config is loaded once at startup; every command below reads paths/audit list from it
-// instead of hardcoding "siteclaw.db"/"sites.json" directly.
-const config = loadConfig();
+// package.json is the single source of truth for the version. It sits one level above both
+// src/cli.ts (pnpm dev) and dist/cli.js (installed package), and npm always ships it.
+const { version } = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf-8"));
+
+// Loaded on first use inside a command rather than at module load, so a malformed
+// siteclaw.config.json is reported through the normal error handling below (clean message,
+// exit 1) instead of crashing with a raw stack trace before the CLI has started.
+let cachedConfig: SiteclawConfig | undefined;
+function getConfig(): SiteclawConfig {
+  cachedConfig ??= loadConfig();
+  return cachedConfig;
+}
+
+const DEVICES: Device[] = ["mobile", "desktop"];
+
+function parseDevice(value: string): Device {
+  if (!DEVICES.includes(value as Device)) {
+    throw new Error(`--device must be "mobile" or "desktop" (got "${value}")`);
+  }
+  return value as Device;
+}
 
 const program = new Command();
 program
   .name("siteclaw")
   .description("Track Lighthouse performance history across client sites")
-  .version("0.2.2")
+  .version(version)
   .option("--json", "Output as JSON");
 
 // Commander only prints command usage by default; this adds the setup steps a first-time
@@ -48,7 +67,7 @@ over time; nothing is sent anywhere, and no site is written to.
 );
 
 // Compares the two most recent runs only, not the full history, so a single new `check`
-// tells you whether the last change helped or hurt.
+// tells you whether the last change helped or hurt. Callers pass one device's runs only.
 function trendArrow(runs: Run[]): string {
   if (runs.length < 2) return "-";
   const diff = runs[runs.length - 1].performanceScore - runs[runs.length - 2].performanceScore;
@@ -86,14 +105,19 @@ function formatBytes(bytes: number): string {
 
 function printDiagnostics(diagnostics: Diagnostics): void {
   console.log("\nDiagnostics:");
-  console.log(`  Server response time (TTFB): ${Math.round(diagnostics.serverResponseTimeMs)}ms`);
+  const ttfb = diagnostics.serverResponseTimeMs;
+  console.log(`  Server response time (TTFB): ${ttfb === null ? "unavailable" : `${Math.round(ttfb)}ms`}`);
   console.log(`  DOM elements: ${diagnostics.domElementCount}`);
-  console.log(`  Network requests: ${diagnostics.totalRequests} (${formatBytes(diagnostics.totalTransferBytes)} transferred)`);
+  console.log(
+    `  Network requests: ${diagnostics.totalRequests} (${formatBytes(diagnostics.totalTransferBytes)} transferred)`,
+  );
   if (diagnostics.legacyHttpRequestCount > 0) {
     console.log(`  Requests still on HTTP/1.1 (not HTTP/2+): ${diagnostics.legacyHttpRequestCount}`);
   }
   if (diagnostics.legacyJavascriptWastedBytes > 0) {
-    console.log(`  Unnecessary legacy JS (old-browser polyfills/transforms): ${formatBytes(diagnostics.legacyJavascriptWastedBytes)}`);
+    console.log(
+      `  Unnecessary legacy JS (old-browser polyfills/transforms): ${formatBytes(diagnostics.legacyJavascriptWastedBytes)}`,
+    );
   }
   if (diagnostics.duplicatedJavascriptWastedBytes > 0) {
     console.log(`  Duplicated JavaScript modules: ${formatBytes(diagnostics.duplicatedJavascriptWastedBytes)}`);
@@ -108,7 +132,7 @@ function printDiagnostics(diagnostics: Diagnostics): void {
 
 function printSecurity(security: SecurityFindings): void {
   console.log("\nSecurity:");
-  console.log(`  HTTPS: ${security.onHttps ? "yes" : "NO — site is not served over HTTPS"}`);
+  console.log(`  HTTPS: ${security.onHttps ? "yes" : "NO (site is not served over HTTPS)"}`);
   console.log(`  HSTS header: ${security.hasHsts ? "present" : "missing"}`);
   console.log(`  CSP against XSS: ${security.hasCspAgainstXss ? "configured" : "missing or weak"}`);
   if (security.deprecatedApiUsages.length > 0) {
@@ -139,17 +163,22 @@ function printComparisonToPrevious(history: Run[]): void {
   console.log(`\nVs. previous check (${previous.timestamp}): score ${direction} ${Math.abs(scoreDiff)}${lcpPart}`);
 }
 
+// Shape of one device's result in `check --json` output.
+type CheckJsonResult = { site: string; url: string; note: string | null; diagnosis: string } & LighthouseResult;
+
+// Returns the JSON result in --json mode (printed by the caller), or null after printing text.
 async function runAndReportOneDevice(
   site: { name: string; url: string },
   device: Device,
   note: string | null,
   isJson: boolean,
-): Promise<any> {
+): Promise<CheckJsonResult | null> {
+  const config = getConfig();
   if (!isJson) console.log(`Running Lighthouse (${device}) against ${site.url}...`);
   const result = await runLighthouse(site.url, config.opportunityAudits, device);
   const db = openDb(config.dbPath);
   insertRun(db, site.name, site.url, result, note);
-  const history = getHistoryForSite(db, site.name).filter((r) => r.device === device);
+  const history = getHistoryForSite(db, site.name, device);
   db.close();
 
   const diagnosis = buildDiagnosis(result);
@@ -170,7 +199,13 @@ async function runAndReportOneDevice(
   if (result.opportunities.length > 0) {
     console.log("\nOpportunities:");
     for (const o of result.opportunities) {
-      console.log(`  ${o.title}: ${o.description}${o.wastedMs ? ` (${o.wastedMs}ms potential savings)` : ""}`);
+      const savings = [
+        o.wastedMs ? `${Math.round(o.wastedMs)}ms` : null,
+        o.wastedBytes ? formatBytes(o.wastedBytes) : null,
+      ].filter(Boolean);
+      console.log(
+        `  ${o.title}: ${o.description}${savings.length ? ` (${savings.join(", ")} potential savings)` : ""}`,
+      );
     }
   }
   printDiagnostics(result.diagnostics);
@@ -187,17 +222,14 @@ program
   .option("--note <text>", "attach a note to this run (e.g. a deploy or change made)")
   .option("--device <device>", "mobile, desktop, or both", "mobile")
   .action(async (siteOrUrl: string, opts: { note?: string; device: string }) => {
-    if (!["mobile", "desktop", "both"].includes(opts.device)) {
-      throw new Error(`--device must be "mobile", "desktop", or "both" (got "${opts.device}")`);
-    }
+    const devices: Device[] = opts.device === "both" ? [...DEVICES] : [parseDevice(opts.device)];
     // Resolves a configured site name first, then falls back to treating the input as a
-    // one-off URL/domain (no sites.json entry required) — see resolveSiteOrUrl for the
+    // one-off URL/domain (no sites.json entry required). See resolveSiteOrUrl for the
     // exact matching rules.
-    const site = resolveSiteOrUrl(siteOrUrl, config.sitesPath);
+    const site = resolveSiteOrUrl(siteOrUrl, getConfig().sitesPath);
     const isJson = program.opts().json;
-    const devices: Device[] = opts.device === "both" ? ["mobile", "desktop"] : [opts.device as Device];
 
-    const jsonResults = [];
+    const jsonResults: CheckJsonResult[] = [];
     for (const device of devices) {
       const jsonResult = await runAndReportOneDevice(site, device, opts.note ?? null, isJson);
       if (jsonResult) jsonResults.push(jsonResult);
@@ -209,8 +241,9 @@ program
 
 program
   .command("list")
-  .description("Show the latest score for every site currently in sites.json")
+  .description("Show the latest score per device for every site currently in sites.json")
   .action(() => {
+    const config = getConfig();
     // The database keeps every run ever recorded, including for sites later removed from
     // sites.json. Filtering by the current site list here keeps `list` showing only what's
     // actively tracked, without deleting the historical rows.
@@ -229,58 +262,83 @@ program
       return;
     }
     for (const run of latest) {
-      console.log(`${run.siteName}\t${run.performanceScore}\t${run.timestamp}`);
+      console.log(`${run.siteName}\t${run.device}\t${run.performanceScore}\t${run.timestamp}`);
     }
   });
 
 program
   .command("history <site>")
-  .description("Show score history for one site")
-  .action((siteName: string) => {
-    const db = openDb(config.dbPath);
-    const runs = getHistoryForSite(db, siteName);
+  .description("Show score history for one site, per device")
+  .option("--device <device>", "mobile or desktop (default: each device that has runs, shown separately)")
+  .action((siteName: string, opts: { device?: string }) => {
+    const devices: Device[] = opts.device ? [parseDevice(opts.device)] : DEVICES;
+    const db = openDb(getConfig().dbPath);
+    // Mobile and desktop scores come from different throttling/emulation and aren't comparable,
+    // so each device gets its own run list and its own trend.
+    const groups = devices
+      .map((device) => {
+        const runs = getHistoryForSite(db, siteName, device);
+        return { device, runs, trend: trendArrow(runs) };
+      })
+      .filter((group) => group.runs.length > 0);
     db.close();
 
     if (program.opts().json) {
-      console.log(JSON.stringify({ site: siteName, runs, trend: trendArrow(runs) }, null, 2));
+      console.log(JSON.stringify({ site: siteName, devices: groups }, null, 2));
       return;
     }
 
-    if (runs.length === 0) {
-      console.log(`No runs recorded yet for "${siteName}".`);
+    if (groups.length === 0) {
+      const scope = opts.device ? ` on ${opts.device}` : "";
+      console.log(`No runs recorded yet for "${siteName}"${scope}.`);
       return;
     }
-    for (const run of runs) {
-      const note = run.note ? ` note: ${run.note}` : "";
-      console.log(`${run.timestamp}\t${run.performanceScore}${note}`);
-    }
-    console.log(`\nTrend: ${trendArrow(runs)}`);
+    groups.forEach((group, i) => {
+      console.log(`${i > 0 ? "\n" : ""}[${group.device}]`);
+      for (const run of group.runs) {
+        const note = run.note ? ` note: ${run.note}` : "";
+        console.log(`${run.timestamp}\t${run.performanceScore}${note}`);
+      }
+      console.log(`Trend: ${group.trend}`);
+    });
   });
 
 program
   .command("correlate")
-  .description("Find shared issues across the latest run of every site currently in sites.json")
-  .action(() => {
+  .description("Find shared issues across the latest run of every site currently in sites.json, per device")
+  .option("--device <device>", "mobile or desktop (default: each device separately)")
+  .action((opts: { device?: string }) => {
+    const config = getConfig();
+    const devices: Device[] = opts.device ? [parseDevice(opts.device)] : DEVICES;
     const configuredNames = new Set(loadSites(config.sitesPath).map((s) => s.name));
     const db = openDb(config.dbPath);
-    const latest = getLatestRunPerSite(db).filter((run) => configuredNames.has(run.siteName));
+    // Correlated per device: a site's own mobile and desktop runs naturally share resources,
+    // and counting both would report a site as "sharing" a resource with itself.
+    const results = devices.map((device) => {
+      const latest = getLatestRunPerSite(db, device).filter((run) => configuredNames.has(run.siteName));
+      return { device, shared: findSharedRenderBlockingResources(latest) };
+    });
     db.close();
 
-    const shared = findSharedRenderBlockingResources(latest);
-
     if (program.opts().json) {
-      console.log(JSON.stringify({ shared: [...shared.entries()].map(([url, sites]) => ({ url, sites })) }, null, 2));
+      const shared = results.flatMap(({ device, shared }) =>
+        [...shared.entries()].map(([url, sites]) => ({ device, url, sites })),
+      );
+      console.log(JSON.stringify({ shared }, null, 2));
       return;
     }
 
-    if (shared.size === 0) {
+    const withShared = results.filter((r) => r.shared.size > 0);
+    if (withShared.length === 0) {
       console.log("No shared render-blocking resources found across sites.");
       return;
     }
-    console.log("Shared render-blocking resources:");
-    for (const [url, sites] of shared) {
-      console.log(`  ${url} -> affects: ${sites.join(", ")}`);
-    }
+    withShared.forEach(({ device, shared }, i) => {
+      console.log(`${i > 0 ? "\n" : ""}Shared render-blocking resources (${device}):`);
+      for (const [url, sites] of shared) {
+        console.log(`  ${url} -> affects: ${sites.join(", ")}`);
+      }
+    });
   });
 
 // Commander exits with code 1 by default when no subcommand is given, which makes a bare
@@ -290,17 +348,18 @@ if (process.argv.length <= 2) {
   process.exit(0);
 }
 
-// Command actions (some async) can throw for expected user errors — an unregistered site
-// name, a malformed sites.json — which would otherwise surface as a raw Node stack trace.
-// This prints just the message and exits 1, the way a CLI's errors should look.
-process.on("unhandledRejection", (err: any) => {
-  console.error(`Error: ${err.message ?? err}`);
+// Command actions (some async) can throw for expected user errors, such as an unregistered
+// site name or a malformed sites.json/siteclaw.config.json, which would otherwise surface as a
+// raw Node stack trace. This prints just the message and exits 1, the way a CLI's errors should look.
+function exitWithError(err: unknown): never {
+  console.error(`Error: ${err instanceof Error ? err.message : String(err)}`);
   process.exit(1);
-});
+}
+
+process.on("unhandledRejection", exitWithError);
 
 try {
   program.parse();
-} catch (err: any) {
-  console.error(`Error: ${err.message ?? err}`);
-  process.exit(1);
+} catch (err) {
+  exitWithError(err);
 }

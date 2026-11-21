@@ -1,5 +1,10 @@
 import Database from "better-sqlite3";
-import type { Diagnostics, LighthouseResult, Run, SecurityFindings } from "./types.js";
+import type { Device, Diagnostics, LighthouseResult, Run, SecurityFindings } from "./types.js";
+
+// Rows written before the device column existed have device NULL; they were all mobile runs
+// (Lighthouse's default at the time), so every device-aware query treats NULL as "mobile",
+// matching rowToRun's fallback below.
+const DEVICE_SQL = "COALESCE(device, 'mobile')";
 
 const EMPTY_CORE_METRICS = { fcp: 0, lcp: 0, speedIndex: 0, tti: 0, tbt: 0, cls: 0 };
 const EMPTY_DIAGNOSTICS: Diagnostics = {
@@ -7,7 +12,7 @@ const EMPTY_DIAGNOSTICS: Diagnostics = {
   totalRequests: 0,
   totalTransferBytes: 0,
   thirdParty: [],
-  serverResponseTimeMs: 0,
+  serverResponseTimeMs: null,
   legacyJavascriptWastedBytes: 0,
   duplicatedJavascriptWastedBytes: 0,
   legacyHttpRequestCount: 0,
@@ -22,9 +27,7 @@ const EMPTY_SECURITY: SecurityFindings = {
 // Adds a column to an existing table if it isn't already there, so older local databases pick
 // up new fields in place instead of needing a manual migration step or losing history.
 function ensureColumn(db: Database.Database, table: string, column: string, type: string): void {
-  const exists = db
-    .prepare(`SELECT 1 FROM pragma_table_info('${table}') WHERE name = ?`)
-    .get(column);
+  const exists = db.prepare(`SELECT 1 FROM pragma_table_info('${table}') WHERE name = ?`).get(column);
   if (!exists) {
     db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${type}`);
   }
@@ -92,7 +95,23 @@ export function insertRun(
 // device/core_metrics/diagnostics/security can be null for rows written before those columns
 // existed; those fall back to empty/neutral defaults (device to "mobile", Lighthouse's own
 // default at the time) rather than crashing on JSON.parse(null).
-function rowToRun(row: any): Run {
+// Mirrors the `runs` table created in openDb. Columns added later by ensureColumn are nullable.
+interface RunRow {
+  id: number;
+  site_name: string;
+  url: string;
+  timestamp: string;
+  performance_score: number;
+  device: Device | null;
+  core_metrics: string | null;
+  render_blocking_resources: string;
+  opportunities: string;
+  diagnostics: string | null;
+  security: string | null;
+  note: string | null;
+}
+
+function rowToRun(row: RunRow): Run {
   return {
     id: row.id,
     siteName: row.site_name,
@@ -109,23 +128,30 @@ function rowToRun(row: any): Run {
   };
 }
 
-// One row per site: the most recent run only. Used by `list` and `correlate`, which only
-// care about current state, not full history.
-export function getLatestRunPerSite(db: ReturnType<typeof openDb>): Run[] {
+// One row per site per device: the most recent run only. Used by `list` and `correlate`, which
+// only care about current state, not full history. Mobile and desktop are kept apart because
+// their scores aren't comparable (different throttling and emulation). Optional `device`
+// narrows the result to one device.
+export function getLatestRunPerSite(db: ReturnType<typeof openDb>, device?: Device): Run[] {
   const rows = db
     .prepare(
       `SELECT r.* FROM runs r
-       WHERE r.id = (SELECT MAX(id) FROM runs WHERE site_name = r.site_name)
-       ORDER BY r.site_name`,
+       WHERE r.id = (
+         SELECT MAX(id) FROM runs
+         WHERE site_name = r.site_name AND ${DEVICE_SQL} = COALESCE(r.device, 'mobile')
+       )
+       ${device ? `AND COALESCE(r.device, 'mobile') = ?` : ""}
+       ORDER BY r.site_name, COALESCE(r.device, 'mobile')`,
     )
-    .all();
+    .all(...(device ? [device] : [])) as RunRow[];
   return rows.map(rowToRun);
 }
 
 // Full run history for one site, oldest first, so trend/diff logic can compare consecutive runs.
-export function getHistoryForSite(db: ReturnType<typeof openDb>, siteName: string): Run[] {
+// Optional `device` narrows it to one device, so trends never compare mobile against desktop.
+export function getHistoryForSite(db: ReturnType<typeof openDb>, siteName: string, device?: Device): Run[] {
   const rows = db
-    .prepare(`SELECT * FROM runs WHERE site_name = ? ORDER BY timestamp ASC`)
-    .all(siteName);
+    .prepare(`SELECT * FROM runs WHERE site_name = ? ${device ? `AND ${DEVICE_SQL} = ?` : ""} ORDER BY timestamp ASC`)
+    .all(...(device ? [siteName, device] : [siteName])) as RunRow[];
   return rows.map(rowToRun);
 }

@@ -12,12 +12,9 @@ export interface SiteclawConfig {
 const DEFAULT_CONFIG: SiteclawConfig = {
   dbPath: "siteclaw.db",
   sitesPath: "sites.json",
-  opportunityAudits: [
-    "uses-optimized-images",
-    "unused-css-rules",
-    "unused-javascript",
-    "total-byte-weight",
-  ],
+  // Every ID here must exist in the installed Lighthouse version; an unknown ID is silently
+  // skipped. image-delivery-insight replaced uses-optimized-images in Lighthouse 13.
+  opportunityAudits: ["image-delivery-insight", "unused-css-rules", "unused-javascript", "total-byte-weight"],
 };
 
 // A missing config file is not an error: it just means "use the defaults," so the tool

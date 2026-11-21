@@ -61,8 +61,42 @@ describe("buildDiagnosis", () => {
   });
 
   it("calls out missing HTTPS regardless of the performance diagnosis", () => {
-    const result = makeResult({ security: { onHttps: false, hasHsts: false, hasCspAgainstXss: false, deprecatedApiUsages: [] } });
+    const result = makeResult({
+      security: { onHttps: false, hasHsts: false, hasCspAgainstXss: false, deprecatedApiUsages: [] },
+    });
     expect(buildDiagnosis(result)).toMatch(/not served over HTTPS/);
+  });
+
+  it("blames first-party JavaScript when TBT is poor and no third party was reported", () => {
+    const result = makeResult({
+      coreMetrics: { fcp: 1000, lcp: 1500, speedIndex: 1500, tti: 2000, tbt: 700, cls: 0.02 },
+    });
+    const diagnosis = buildDiagnosis(result);
+    expect(diagnosis).toMatch(/Root cause likely the site's own JavaScript/);
+    expect(diagnosis).not.toMatch(/No single dominant bottleneck/);
+    expect(diagnosis).toMatch(/Published research/);
+  });
+
+  it("makes no server-side verdict when TTFB is unavailable (null)", () => {
+    const unavailable = { ...makeResult().diagnostics, serverResponseTimeMs: null };
+    expect(buildDiagnosis(makeResult({ diagnostics: unavailable }))).toMatch(
+      /No single dominant bottleneck: main-thread work and LCP .*server response time unavailable/,
+    );
+    const slowLcp = makeResult({
+      diagnostics: unavailable,
+      coreMetrics: { fcp: 1000, lcp: 5000, speedIndex: 1500, tti: 2000, tbt: 50, cls: 0.02 },
+    });
+    const diagnosis = buildDiagnosis(slowLcp);
+    expect(diagnosis).toMatch(/server response time unavailable/);
+    expect(diagnosis).not.toMatch(/fast server/);
+  });
+
+  it("treats a measured 0ms TTFB as a real, fast response", () => {
+    const result = makeResult({
+      diagnostics: { ...makeResult().diagnostics, serverResponseTimeMs: 0 },
+      coreMetrics: { fcp: 1000, lcp: 5000, speedIndex: 1500, tti: 2000, tbt: 50, cls: 0.02 },
+    });
+    expect(buildDiagnosis(result)).toMatch(/with a fast server \(TTFB 0ms\)/);
   });
 
   it("only appends the research context when something is genuinely poor", () => {

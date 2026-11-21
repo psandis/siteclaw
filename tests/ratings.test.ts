@@ -21,6 +21,12 @@ describe("rate", () => {
     expect(rate("tbt", 700)).toBe("poor");
   });
 
+  it("rates TTFB against web.dev's published thresholds", () => {
+    expect(rate("ttfb", 800)).toBe("good");
+    expect(rate("ttfb", 1800)).toBe("needs improvement");
+    expect(rate("ttfb", 1801)).toBe("poor");
+  });
+
   it("treats the boundary value itself as still passing (<=, not <)", () => {
     expect(rate("lcp", 2500)).toBe("good");
     expect(rate("cls", 0.1)).toBe("good");

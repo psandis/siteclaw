@@ -9,7 +9,7 @@ describe("loadConfig", () => {
     expect(loadConfig("nonexistent.config.json")).toEqual({
       dbPath: "siteclaw.db",
       sitesPath: "sites.json",
-      opportunityAudits: ["uses-optimized-images", "unused-css-rules", "unused-javascript", "total-byte-weight"],
+      opportunityAudits: ["image-delivery-insight", "unused-css-rules", "unused-javascript", "total-byte-weight"],
     });
   });
 

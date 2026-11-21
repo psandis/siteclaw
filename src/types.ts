@@ -28,7 +28,7 @@ export interface CoreMetrics {
   cls: number;
 }
 
-// A single third-party origin's impact, from Lighthouse's own third-party-summary audit.
+// A single third-party origin's impact, from Lighthouse's third-parties-insight audit.
 export interface ThirdPartyImpact {
   entity: string;
   blockingMs: number;
@@ -40,10 +40,12 @@ export interface Diagnostics {
   totalRequests: number;
   totalTransferBytes: number;
   thirdParty: ThirdPartyImpact[];
-  // Server response time (TTFB), in ms — from Lighthouse's server-response-time audit.
+  // Server response time (TTFB), in ms, from Lighthouse's server-response-time audit.
   // Distinguishes "the page is slow because the server took long to respond" from
   // "the page is slow because of client-side script/render work" (FCP/LCP alone can't).
-  serverResponseTimeMs: number;
+  // null when Lighthouse could not measure it (the audit errors with no numericValue).
+  // 0 is a real value: Lighthouse rounds to whole ms, so a sub-0.5ms response records 0.
+  serverResponseTimeMs: number | null;
   // Wasted bytes from shipping unnecessary legacy JS transforms/polyfills for old browsers.
   legacyJavascriptWastedBytes: number;
   // Wasted bytes from the same JS module being bundled/downloaded more than once.
@@ -61,7 +63,7 @@ export interface SecurityFindings {
   deprecatedApiUsages: string[];
 }
 
-// Lighthouse ships exactly two device presets — mobile (throttled 4G, MotoG4 emulation,
+// Lighthouse ships exactly two device presets: mobile (throttled 4G, MotoG4 emulation,
 // the default) and desktop (untethered, 1350x940). There is no built-in "tablet" preset.
 export type Device = "mobile" | "desktop";
 

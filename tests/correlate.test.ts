@@ -46,6 +46,19 @@ describe("findSharedRenderBlockingResources", () => {
     expect(findSharedRenderBlockingResources(runs).size).toBe(0);
   });
 
+  it("lists a site once even if its run reports the same resource twice", () => {
+    const runs = [
+      makeRun("site-a", ["https://shared.com/lib.js", "https://shared.com/lib.js"]),
+      makeRun("site-b", ["https://shared.com/lib.js"]),
+    ];
+    expect(findSharedRenderBlockingResources(runs).get("https://shared.com/lib.js")).toEqual(["site-a", "site-b"]);
+  });
+
+  it("does not report a resource seen only on one site", () => {
+    const runs = [makeRun("site-a", ["https://a.com/lib.js", "https://a.com/lib.js"])];
+    expect(findSharedRenderBlockingResources(runs).size).toBe(0);
+  });
+
   it("returns an empty map for no runs", () => {
     expect(findSharedRenderBlockingResources([]).size).toBe(0);
   });
