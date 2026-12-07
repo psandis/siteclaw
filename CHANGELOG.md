@@ -2,6 +2,12 @@
 
 All notable changes to this project are documented here. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versioning follows [Semantic Versioning](https://semver.org/).
 
+## [0.2.4] - 2026-12-07
+
+### Changed
+- Dependencies updated to their latest versions: lighthouse 13.7.0, vite 8.4.1, vitest 5.1.2, biome 2.6.10 and @types/node 26.6.11. This also clears the one known low-severity vulnerability reported by `pnpm audit`.
+- README: the `SKILL.md` example shows version 0.2.4.
+
 ## [0.2.3] - 2026-11-21
 
 ### Fixed
