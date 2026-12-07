@@ -25,16 +25,16 @@
     "better-sqlite3": "^13.2.0",
     "chrome-launcher": "^1.2.3",
     "commander": "^15.1.0",
-    "lighthouse": "^13.6.0"
+    "lighthouse": "^13.7.0"
   },
   "devDependencies": {
-    "@biomejs/biome": "^2.6.8",
+    "@biomejs/biome": "^2.6.10",
     "@types/better-sqlite3": "^9.6.0",
-    "@types/node": "^22.20.3",
+    "@types/node": "^26.6.11",
     "tsx": "^4.23.15",
     "typescript": "^7.0.2",
-    "vite": "^8.3.8",
-    "vitest": "^5.1.1"
+    "vite": "^8.4.1",
+    "vitest": "^5.1.2"
   },
   "packageManager": "pnpm@10.12.1",
   "pnpm": {
